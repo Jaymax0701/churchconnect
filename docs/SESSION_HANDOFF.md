@@ -571,3 +571,24 @@ Keep all scripts review-only until disposable PostgreSQL validation and the comp
   11. Repeat relevant cases with actor/target UUID order reversed; verify lock waits and absence of unexpected deadlocks.
 - Static review does not prove deadlock freedom or establish that the live active project has the 0014 audit table. The owner-supplied preflight previously showed that table absent. 0014 must be separately approved/applied and its resulting owner, RLS, grants, constraints, and append-only trigger verified before a future trusted promotion run.
 - No SQL was executed; no active Supabase schema/data changed; no PR was opened; no merge or deployment occurred.
+
+
+## 2026-12-21 — Bahasa Melayu-first membership and family MVP baseline
+
+- Owner confirmed that ChurchConnect must use Bahasa Melayu as its primary member-facing language. English may be added later as an additional language.
+- Re-inspected the current GitHub branch `feature/authorization-sql-hardening` and confirmed the repository already contains:
+  - React 19 + TypeScript + Vite frontend with Supabase.
+  - Public site, member portal, Admin routes, sign-up/login, account settings, family management, and family invitation acceptance.
+  - Existing family/household architecture documentation and review-only SQL for family foundation, managed children, invitations, and household roster workflows.
+- Important correction to older planning: `docs/ROADMAP.md` still describes the app shell as the current focus and lists family/member registration as future work. This is stale relative to the current code, owner-supplied live schema, and family architecture. Reconcile the roadmap before treating its phase labels as current truth.
+- Frontend review found member-facing English still present in `SignUpPage.tsx`, `MemberPortalPage.tsx`, `FamilyManagementPage.tsx`, `MemberPortalLayout.tsx`, and public-site components. The sign-up form currently defaults its privacy notice language state to `en`. A centralized localization approach is preferable to scattered inline translations.
+- Existing family architecture decisions in `docs/FAMILY_HOUSEHOLD_ARCHITECTURE.md` remain the product authority: person, Auth account, household, and congregation membership are separate; managed children under 12 have no login; one active primary household in initial release; Family Leader appointment/transfer and guardian consent are distinct; sensitive data requires scoped access.
+- Created `docs/MEMBERSHIP_AND_FAMILY_MVP.md` on this branch. It maps the 12 purposes from the church-membership poster into ChurchConnect capabilities, defines the Bahasa Melayu-first product direction, MVP boundaries, member journeys, acceptance criteria, and outstanding verification items. File was fetched back from GitHub and verified after creation.
+- New document commit: `cd185536ee1f2c0b8d1256eb9c9283eb77285ce0`; verified blob SHA: `9d513adf8d5356e63bdf2c53bcba14f582746977`.
+- The following live-schema capture is still outstanding before preparing the local baseline: exact `families` table columns/constraints/indexes/triggers/RLS and `public.is_active_family_member(uuid)` definition. The existing `family_members` SELECT policy depends on that helper. Do not invent the missing definitions.
+- Next safe work:
+  1. Complete the missing family schema capture.
+  2. Reconcile existing frontend and database architecture against the MVP requirements.
+  3. Design and implement centralized Bahasa Melayu-first localization on the development branch, then fetch back and run a real build/lint in the user's development environment before considering it validated.
+  4. Continue the local Docker PostgreSQL 17 baseline and authorization/concurrency tests.
+- No Supabase SQL was executed. No Supabase schema/data or settings changed. No Edge Function or frontend deployment occurred. No PR was opened or merged.
