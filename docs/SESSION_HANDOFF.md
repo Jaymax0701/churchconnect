@@ -592,3 +592,25 @@ Keep all scripts review-only until disposable PostgreSQL validation and the comp
   3. Design and implement centralized Bahasa Melayu-first localization on the development branch, then fetch back and run a real build/lint in the user's development environment before considering it validated.
   4. Continue the local Docker PostgreSQL 17 baseline and authorization/concurrency tests.
 - No Supabase SQL was executed. No Supabase schema/data or settings changed. No Edge Function or frontend deployment occurred. No PR was opened or merged.
+
+
+## 2026-12-21 — Family schema dependency capture completed
+
+Owner supplied the remaining live schema evidence for `families` and its membership helper:
+
+- `public.families` columns: `id`, `family_name`, `household_address`, `shared_contact_phone`, `created_by_person_id`, `created_by_auth_user_id`, `created_at`, `updated_at`.
+- Constraints:
+  - `families_pkey`
+  - `families_family_name_check`: trimmed family name length 1–160
+  - `families_created_by_person_id_fkey` → `people(id)` ON DELETE RESTRICT
+  - `families_created_by_auth_user_id_fkey` → `auth.users(id)` ON DELETE RESTRICT
+- Only reported index is the primary-key index.
+- The owner-supplied trigger query returned no trigger rows for `families`.
+- RLS policy: `families_select_active_member_household`, SELECT authenticated, using `is_active_family_member(id)`.
+- `public.is_active_family_member(uuid)` is STABLE SECURITY DEFINER with empty search_path; it requires the caller's approved profile and an active `family_members` row in the requested household.
+- `public.is_active_family_leader_of_person(uuid)` is also available from earlier owner-supplied evidence and checks approved profile, active primary Family Leader and active target household membership.
+- `family_members` schema/constraints and its SELECT policy were captured earlier. That policy calls `is_active_family_member(family_id)`.
+- Existing `docs/FAMILY_HOUSEHOLD_ARCHITECTURE.md` was re-read. It remains the approved product architecture. Important rules: people/Auth accounts/households/congregation membership are separate; under-12 children have no Auth accounts; Family Leader is not automatically a legal guardian; leader nomination/transfer requires acceptance and audit; one active primary household per person in initial release; sensitive information must be scoped.
+- Existing family workflow review history: 0008/0009 foundation and 0010 managed-child creation are historical review scripts; 0012 family workspace roster/household updates was manually applied according to the architecture doc; 0013 invitations remains review-only according to the architecture doc. Do not replay historical scripts blindly.
+- This completes the previously missing `families` table/helper evidence for the local PostgreSQL baseline. It does not establish that the entire Supabase Auth schema or every family workflow is reproduced locally.
+- Next safe step: prepare a controlled PostgreSQL 17 local test baseline using only owner-supplied live structures and exact reviewed helper/guard definitions. Keep it clearly labelled as a disposable test harness, with no production data. Run it only in `churchconnect_test`. Do not reset or drop the database or existing containers/volumes.
