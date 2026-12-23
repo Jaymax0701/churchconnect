@@ -65,6 +65,29 @@ BEGIN
         RAISE EXCEPTION 'Authentication required';
     END IF;
 
+    IF p_target_user_id IS NULL OR p_ministry_id IS NULL THEN
+        RAISE EXCEPTION 'Target user and ministry are required';
+    END IF;
+
+    IF p_target_user_id = v_actor THEN
+        RAISE EXCEPTION 'Self-assignment is not permitted';
+    END IF;
+
+    -- Lock actor and target account rows in deterministic UUID order.
+    -- This serializes account suspension/deletion/ban and profile
+    -- approval changes against the authorization decision.
+    PERFORM au.id
+    FROM auth.users AS au
+    WHERE au.id IN (v_actor, p_target_user_id)
+    ORDER BY au.id
+    FOR UPDATE;
+
+    PERFORM pr.id
+    FROM public.profiles AS pr
+    WHERE pr.id IN (v_actor, p_target_user_id)
+    ORDER BY pr.id
+    FOR UPDATE;
+
     IF NOT EXISTS (
         SELECT 1
         FROM auth.users AS au
@@ -75,14 +98,6 @@ BEGIN
           AND pr.is_approved IS TRUE
     ) THEN
         RAISE EXCEPTION 'Active approved account required';
-    END IF;
-
-    IF p_target_user_id IS NULL OR p_ministry_id IS NULL THEN
-        RAISE EXCEPTION 'Target user and ministry are required';
-    END IF;
-
-    IF p_target_user_id = v_actor THEN
-        RAISE EXCEPTION 'Self-assignment is not permitted';
     END IF;
 
     IF p_role_id NOT IN ('ministry_leader', 'ministry_volunteer') THEN
@@ -105,14 +120,25 @@ BEGIN
         RAISE EXCEPTION 'Target account must be active and approved';
     END IF;
 
-    IF NOT EXISTS (
-        SELECT 1
-        FROM public.ministries AS mn
-        WHERE mn.id = p_ministry_id
-          AND mn.is_active IS TRUE
-    ) THEN
+    -- Hold the ministry row stable while its active state authorizes
+    -- this assignment. A concurrent deactivation must wait.
+    PERFORM mn.id
+    FROM public.ministries AS mn
+    WHERE mn.id = p_ministry_id
+      AND mn.is_active IS TRUE
+    FOR SHARE;
+
+    IF NOT FOUND THEN
         RAISE EXCEPTION 'Ministry does not exist or is inactive';
     END IF;
+
+    -- Lock the actor's global authority rows before evaluating them.
+    PERFORM ur.id
+    FROM public.user_roles AS ur
+    WHERE ur.user_id = v_actor
+      AND ur.scope_type = 'global'
+      AND ur.role_id IN ('superadmin', 'church_admin')
+    FOR SHARE;
 
     v_is_global_admin :=
         public.current_user_has_role('superadmin')
@@ -123,17 +149,17 @@ BEGIN
             RAISE EXCEPTION 'Ministry leaders may assign volunteers only';
         END IF;
 
-        SELECT EXISTS (
-            SELECT 1
-            FROM public.user_roles AS ur
-            JOIN public.profiles AS pr ON pr.id = ur.user_id
-            WHERE ur.user_id = v_actor
-              AND ur.role_id = 'ministry_leader'
-              AND ur.scope_type = 'ministry'
-              AND ur.ministry_id = p_ministry_id
-              AND pr.is_approved IS TRUE
-        )
-        INTO v_is_own_ministry_leader;
+        -- Lock the qualifying leader assignment so a concurrent
+        -- removal cannot revoke delegation mid-operation.
+        PERFORM ur.id
+        FROM public.user_roles AS ur
+        WHERE ur.user_id = v_actor
+          AND ur.role_id = 'ministry_leader'
+          AND ur.scope_type = 'ministry'
+          AND ur.ministry_id = p_ministry_id
+        FOR SHARE;
+
+        v_is_own_ministry_leader := FOUND;
 
         IF NOT v_is_own_ministry_leader THEN
             RAISE EXCEPTION 'Not authorized to manage assignments in this ministry';
@@ -188,6 +214,8 @@ AS $function$
 DECLARE
     v_actor UUID := auth.uid();
     v_assignment public.user_roles%ROWTYPE;
+    v_initial_target_user_id UUID;
+    v_initial_ministry_id UUID;
     v_is_global_admin BOOLEAN := FALSE;
     v_is_own_ministry_leader BOOLEAN := FALSE;
 BEGIN
@@ -201,12 +229,14 @@ BEGIN
         RAISE EXCEPTION 'Assignment and reason are required';
     END IF;
 
+    -- Read the assignment identifiers first without taking a row lock.
+    -- Account and ministry locks are acquired before the assignment
+    -- lock to keep a consistent lock order with assign_ministry_role.
     SELECT *
     INTO v_assignment
     FROM public.user_roles
     WHERE id = p_assignment_id
-      AND scope_type = 'ministry'
-    FOR UPDATE;
+      AND scope_type = 'ministry';
 
     IF NOT FOUND THEN
         RAISE EXCEPTION 'Ministry assignment not found';
@@ -220,6 +250,73 @@ BEGIN
         RAISE EXCEPTION 'Self-removal is not permitted through this workflow';
     END IF;
 
+    v_initial_target_user_id := v_assignment.user_id;
+    v_initial_ministry_id := v_assignment.ministry_id;
+
+    -- Deterministic account lock order serializes status changes.
+    PERFORM au.id
+    FROM auth.users AS au
+    WHERE au.id IN (v_actor, v_initial_target_user_id)
+    ORDER BY au.id
+    FOR UPDATE;
+
+    PERFORM pr.id
+    FROM public.profiles AS pr
+    WHERE pr.id IN (v_actor, v_initial_target_user_id)
+    ORDER BY pr.id
+    FOR UPDATE;
+
+    IF NOT EXISTS (
+        SELECT 1
+        FROM auth.users AS au
+        JOIN public.profiles AS pr ON pr.id = au.id
+        WHERE au.id = v_actor
+          AND au.deleted_at IS NULL
+          AND (au.banned_until IS NULL OR au.banned_until <= NOW())
+          AND pr.is_approved IS TRUE
+    ) THEN
+        RAISE EXCEPTION 'Active approved account required';
+    END IF;
+
+    -- Serialize ministry deactivation with the delegated authority
+    -- check. Global administrators may remove assignments even when
+    -- the ministry is inactive, but the ministry row must still exist.
+    PERFORM mn.id
+    FROM public.ministries AS mn
+    WHERE mn.id = v_initial_ministry_id
+    FOR SHARE;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Ministry not found';
+    END IF;
+
+    -- Re-read and lock the assignment after acquiring earlier locks;
+    -- it may have been removed or changed while locks were awaited.
+    SELECT *
+    INTO v_assignment
+    FROM public.user_roles
+    WHERE id = p_assignment_id
+      AND scope_type = 'ministry'
+    FOR UPDATE;
+
+    IF NOT FOUND THEN
+        RAISE EXCEPTION 'Ministry assignment no longer exists';
+    END IF;
+
+    IF v_assignment.role_id NOT IN ('ministry_leader', 'ministry_volunteer')
+       OR v_assignment.user_id = v_actor
+       OR v_assignment.user_id IS DISTINCT FROM v_initial_target_user_id
+       OR v_assignment.ministry_id IS DISTINCT FROM v_initial_ministry_id THEN
+        RAISE EXCEPTION 'Assignment changed while removal was being authorized';
+    END IF;
+
+    PERFORM ur.id
+    FROM public.user_roles AS ur
+    WHERE ur.user_id = v_actor
+      AND ur.scope_type = 'global'
+      AND ur.role_id IN ('superadmin', 'church_admin')
+    FOR SHARE;
+
     v_is_global_admin :=
         public.current_user_has_role('superadmin')
         OR public.current_user_has_role('church_admin');
@@ -229,19 +326,23 @@ BEGIN
             RAISE EXCEPTION 'Ministry leaders may remove volunteers only';
         END IF;
 
-        SELECT EXISTS (
-            SELECT 1
-            FROM public.user_roles AS ur
-            JOIN public.profiles AS pr ON pr.id = ur.user_id
-            JOIN public.ministries AS mn ON mn.id = ur.ministry_id
-            WHERE ur.user_id = v_actor
-              AND ur.role_id = 'ministry_leader'
-              AND ur.scope_type = 'ministry'
-              AND ur.ministry_id = v_assignment.ministry_id
-              AND pr.is_approved IS TRUE
-              AND mn.is_active IS TRUE
-        )
-        INTO v_is_own_ministry_leader;
+        -- The ministry row is already locked FOR SHARE above.
+        -- Lock the leader assignment to prevent concurrent revocation.
+        PERFORM ur.id
+        FROM public.user_roles AS ur
+        WHERE ur.user_id = v_actor
+          AND ur.role_id = 'ministry_leader'
+          AND ur.scope_type = 'ministry'
+          AND ur.ministry_id = v_assignment.ministry_id
+        FOR SHARE;
+
+        v_is_own_ministry_leader := FOUND
+            AND EXISTS (
+                SELECT 1
+                FROM public.ministries AS mn
+                WHERE mn.id = v_assignment.ministry_id
+                  AND mn.is_active IS TRUE
+            );
 
         IF NOT v_is_own_ministry_leader THEN
             RAISE EXCEPTION 'Not authorized to manage assignments in this ministry';
@@ -295,12 +396,8 @@ DECLARE
     v_actor UUID := auth.uid();
     v_old_active BOOLEAN;
 BEGIN
-    IF v_actor IS NULL
-       OR NOT (
-            public.current_user_has_role('superadmin')
-            OR public.current_user_has_role('church_admin')
-       ) THEN
-        RAISE EXCEPTION 'Not authorized';
+    IF v_actor IS NULL THEN
+        RAISE EXCEPTION 'Authentication required';
     END IF;
 
     IF p_ministry_id IS NULL
@@ -309,6 +406,37 @@ BEGIN
        OR p_reason IS NULL
        OR length(btrim(p_reason)) = 0 THEN
         RAISE EXCEPTION 'Ministry, module, status and reason are required';
+    END IF;
+
+    -- Lock the actor account/profile and revalidate status before
+    -- relying on the global administrator assignment.
+    PERFORM au.id
+    FROM auth.users AS au
+    WHERE au.id = v_actor
+    FOR UPDATE;
+
+    PERFORM pr.id
+    FROM public.profiles AS pr
+    WHERE pr.id = v_actor
+    FOR UPDATE;
+
+    IF NOT public.current_user_is_active_approved() THEN
+        RAISE EXCEPTION 'Active approved account required';
+    END IF;
+
+    PERFORM ur.id
+    FROM public.user_roles AS ur
+    WHERE ur.user_id = v_actor
+      AND ur.scope_type = 'global'
+      AND ur.role_id IN ('superadmin', 'church_admin')
+    ORDER BY ur.role_id
+    FOR SHARE;
+
+    IF NOT (
+        public.current_user_has_role('superadmin')
+        OR public.current_user_has_role('church_admin')
+    ) THEN
+        RAISE EXCEPTION 'Not authorized';
     END IF;
 
     IF NOT EXISTS (
@@ -325,34 +453,52 @@ BEGIN
         RAISE EXCEPTION 'Module not found';
     END IF;
 
-    SELECT is_active
-    INTO v_old_active
-    FROM public.ministry_modules
-    WHERE ministry_id = p_ministry_id
-      AND module_id = p_module_id
-    FOR UPDATE;
+    -- Handle concurrent first-time activation safely. The unique
+    -- primary key arbitrates competing inserts; only the transaction
+    -- that creates the mapping writes the initial audit event.
+    IF p_is_active IS FALSE THEN
+        SELECT is_active
+        INTO v_old_active
+        FROM public.ministry_modules
+        WHERE ministry_id = p_ministry_id
+          AND module_id = p_module_id
+        FOR UPDATE;
 
-    IF NOT FOUND THEN
-        IF p_is_active IS FALSE THEN
+        IF NOT FOUND THEN
             RAISE EXCEPTION 'Cannot deactivate a mapping that does not exist';
         END IF;
-
+    ELSE
         INSERT INTO public.ministry_modules (
             ministry_id, module_id, is_active,
             created_by, updated_by
         )
         VALUES (
             p_ministry_id, p_module_id, TRUE, v_actor, v_actor
-        );
-
-        INSERT INTO public.ministry_module_audit (
-            ministry_id, module_id, operation, actor_user_id, reason
         )
-        VALUES (
-            p_ministry_id, p_module_id, 'activated', v_actor, btrim(p_reason)
-        );
+        ON CONFLICT (ministry_id, module_id) DO NOTHING
+        RETURNING is_active INTO v_old_active;
 
-        RETURN TRUE;
+        IF FOUND THEN
+            INSERT INTO public.ministry_module_audit (
+                ministry_id, module_id, operation, actor_user_id, reason
+            )
+            VALUES (
+                p_ministry_id, p_module_id, 'activated', v_actor, btrim(p_reason)
+            );
+
+            RETURN TRUE;
+        END IF;
+
+        SELECT is_active
+        INTO v_old_active
+        FROM public.ministry_modules
+        WHERE ministry_id = p_ministry_id
+          AND module_id = p_module_id
+        FOR UPDATE;
+
+        IF NOT FOUND THEN
+            RAISE EXCEPTION 'Unable to create or retrieve ministry-module mapping';
+        END IF;
     END IF;
 
     IF v_old_active IS DISTINCT FROM p_is_active THEN
@@ -398,11 +544,20 @@ COMMIT;
 -- 3. Confirm user_roles columns and existing integrity triggers.
 -- 4. Confirm duplicate assignment raises a safe unique violation.
 --    The existing unique assignment index is relied upon.
--- 5. Confirm leader authority is checked against active ministry
---    membership and that leaders cannot assign/remove leaders.
--- 6. Test simultaneous assignment/removal requests and audit
---    atomicity.
--- 7. Verify the mapping audit is append-only after grants/policies
---    are configured in the next review script.
--- 8. Global administrators can still reactivate mappings.
+-- 5. Confirm actor/target Auth and profile rows are locked in
+--    deterministic UUID order and revalidated before mutation.
+-- 6. Confirm ministry rows and delegated leader assignments are
+--    locked so concurrent deactivation/revocation cannot race.
+-- 7. Confirm removal rechecks the assignment identity after waiting
+--    for locks, and that no lock-order deadlock is introduced.
+-- 8. Test concurrent account suspension, approval revocation,
+--    ministry deactivation, leader removal, assignment/removal,
+--    and audit atomicity in a disposable PostgreSQL database.
+-- 8A. Test concurrent first-time mapping activation produces one
+--     mapping row and one initial activation audit event.
+-- 8B. Test administrator-role revocation against mapping changes.
+-- 9. Verify duplicate assignment raises a safe unique violation.
+-- 10. Verify the mapping audit is append-only after grants/policies
+--     are configured in the next review script.
+-- 11. Global administrators can still reactivate mappings.
 -- ============================================================
