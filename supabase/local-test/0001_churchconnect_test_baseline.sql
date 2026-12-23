@@ -14,7 +14,7 @@ BEGIN;
 CREATE SCHEMA IF NOT EXISTS auth;
 
 -- Minimal Supabase-style database roles required by the RLS policies below.
-DO $
+DO $$
 BEGIN
   IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN
     EXECUTE 'CREATE ROLE anon NOLOGIN';
@@ -26,9 +26,9 @@ BEGIN
     EXECUTE 'CREATE ROLE service_role NOLOGIN BYPASSRLS';
   END IF;
 END;
-$;
+$$;
 
-DO $
+DO $$
 BEGIN
   IF to_regclass('auth.users') IS NOT NULL
      OR to_regclass('public.people') IS NOT NULL
