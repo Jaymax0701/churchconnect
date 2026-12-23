@@ -28,7 +28,7 @@ BEGIN
 END;
 $;
 
-DO $$
+DO $
 BEGIN
   IF to_regclass('auth.users') IS NOT NULL
      OR to_regclass('public.people') IS NOT NULL
