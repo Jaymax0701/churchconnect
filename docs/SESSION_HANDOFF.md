@@ -614,3 +614,31 @@ Owner supplied the remaining live schema evidence for `families` and its members
 - Existing family workflow review history: 0008/0009 foundation and 0010 managed-child creation are historical review scripts; 0012 family workspace roster/household updates was manually applied according to the architecture doc; 0013 invitations remains review-only according to the architecture doc. Do not replay historical scripts blindly.
 - This completes the previously missing `families` table/helper evidence for the local PostgreSQL baseline. It does not establish that the entire Supabase Auth schema or every family workflow is reproduced locally.
 - Next safe step: prepare a controlled PostgreSQL 17 local test baseline using only owner-supplied live structures and exact reviewed helper/guard definitions. Keep it clearly labelled as a disposable test harness, with no production data. Run it only in `churchconnect_test`. Do not reset or drop the database or existing containers/volumes.
+
+## 2026-12-23 — Local PostgreSQL 17 baseline authorization tests completed
+
+- Owner successfully created the fictional local test fixtures in `churchconnect_test`: 3 Auth users, 3 people, 3 profiles, 2 families, 3 family-membership rows, and 3 privacy-consent records.
+- Ran RLS SELECT tests as the non-superuser `authenticated` role, setting `request.jwt.claim.sub` for each test identity:
+  - Alex (Morgan Family Leader): all 10 expected visibility checks passed. He sees his own profile/consent, Morgan Family and its two members, and both Alex and Blake person records; he cannot see Taylor Family, Casey, or another user's profile/consent.
+  - Blake (active ordinary member): all 10 expected visibility checks passed. He sees Morgan Family and its two membership rows, but only his own profile, person record, and consent record; he cannot see Alex's person record.
+  - Casey (Taylor Family Leader): all 10 expected visibility checks passed. He sees only Taylor Family, its one membership row, and his own profile/person/consent; he cannot see Morgan Family or its people.
+  - Total: 30/30 SELECT visibility checks matched expected results.
+- Profile name update tests passed:
+  - Alex: UPDATE affected 1 row.
+  - Blake: UPDATE affected 0 rows under the current `can_update_own_profile_name()` helper.
+  - Casey: UPDATE affected 1 row.
+  - Each test transaction was rolled back; no fixture names were changed.
+- Column privilege inspection confirmed `authenticated` can UPDATE `profiles.full_name`, but cannot UPDATE `is_approved`, `approved_by`, `secondary_email`, or `person_id`.
+- Table privilege inspection confirmed the intended least-privilege matrix for all 11 public tables:
+  - `authenticated`: SELECT only on families, family_members, people, privacy_consent_records, and profiles; no table-level INSERT/UPDATE/DELETE; no access to ministries, modules, permissions, role_permissions, roles, or user_roles.
+  - `anon`: no SELECT/INSERT/UPDATE/DELETE on any of the 11 public tables.
+  - The separate column-level `profiles.full_name` UPDATE grant remains in effect.
+- Important design question remains open: `can_update_own_profile_name()` returns true when the user has no active non-primary family membership; it is not strictly a test for family-leader status. Current fixtures demonstrate leader allowed/member denied, but do not establish the intended product rule for users without an active family membership. Review and decide the intended policy before changing the helper or its review SQL.
+- Validation scope: these results are from the disposable local PostgreSQL 17 harness only. They do not prove full Supabase Auth parity, frontend/API behavior, all mutation paths, or production security. The local baseline is not a Supabase migration.
+- No Supabase SQL was executed; no live schema/data or settings changed; no Edge Function/frontend deployment, PR, or merge occurred.
+- Next safe steps:
+  1. Decide the intended profile-name editing rule for users without active family membership, then review the helper and related policy.
+  2. Add explicit negative tests for forbidden INSERT/DELETE and sensitive-column UPDATE attempts if broader behavioral coverage is required.
+  3. Update the behavioral test plan with these local test cases and distinguish tested local behavior from untested production behavior.
+  4. Continue with the remaining authorization workflows and concurrency tests in the disposable database; do not apply review scripts to Supabase without separate explicit approval.
+
